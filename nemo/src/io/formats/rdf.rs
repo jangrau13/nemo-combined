@@ -113,6 +113,24 @@ pub struct RdfHandler {
 }
 
 impl RdfHandler {
+    /// Create a new [RdfHandler] for the given RDF variant.
+    ///
+    /// This provides a simple constructor for programmatic use,
+    /// similar to [DsvHandler::new].
+    ///
+    /// The arity is automatically determined from the variant:
+    /// - 3 for triple formats (NTriples, Turtle, RDFXML)
+    /// - 4 for quad formats (NQuads, TriG)
+    pub fn new(variant: RdfVariant) -> Self {
+        Self {
+            base: None,
+            variant,
+            value_formats: RdfValueFormats::default(variant.arity()),
+            limit: None,
+            patterns: Vec::new(),
+        }
+    }
+
     /// Return the [SupportedFormatTag] for this handler.
     pub fn format_tag(&self) -> SupportedFormatTag {
         SupportedFormatTag::Rdf(match self.variant {

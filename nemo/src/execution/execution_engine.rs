@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use nemo_physical::{
+    datasources::table_providers::TableProvider,
     datavalues::AnyDataValue,
     dictionary::DvDict,
     management::database::sources::{SimpleTable, TableSource},
@@ -195,6 +196,164 @@ impl<Strategy: RuleSelectionStrategy> ExecutionEngine<Strategy> {
         }
 
         Ok(())
+    }
+
+    /// Initialize [ExecutionEngine] with programmatic facts.
+    ///
+    /// This allows loading data directly from memory instead of using `@import` directives.
+    /// The `facts` parameter maps predicate names to (arity, rows) tuples.
+    ///
+    /// # Example
+    /// ```ignore
+    /// let mut facts = HashMap::new();
+    /// facts.insert(
+    ///     "triple".to_string(),
+    ///     (3, vec![
+    ///         vec![AnyDataValue::new_iri("http://ex.org/a".into()), ...],
+    ///     ])
+    /// );
+    /// let engine = ExecutionEngine::initialize_with_facts(program, import_manager, facts).await?;
+    /// ```
+    pub async fn initialize_with_facts(
+        program: Program,
+        import_manager: ImportManager,
+        facts: HashMap<String, (usize, Vec<Vec<AnyDataValue>>)>,
+    ) -> Result<Self, Error> {
+        Self::initialize_with_data(program, import_manager, facts, HashMap::new()).await
+    }
+
+    /// Initialize [ExecutionEngine] with programmatic facts and data providers.
+    ///
+    /// This is the most flexible initialization method, allowing both:
+    /// - Raw facts as `Vec<Vec<AnyDataValue>>`
+    /// - Data providers (e.g., from RDF/CSV strings) as `Box<dyn TableProvider>`
+    ///
+    /// # Arguments
+    /// * `program` - The compiled Nemo program
+    /// * `import_manager` - The import manager for resolving resources
+    /// * `facts` - Raw facts as a map of predicate name to (arity, rows)
+    /// * `providers` - Data providers as a map of predicate name to (arity, provider)
+    ///
+    /// # Example
+    /// ```ignore
+    /// use nemo::io::formats::rdf::{RdfHandler, RdfVariant};
+    /// use std::io::Cursor;
+    ///
+    /// let turtle_content = r#"
+    ///     @prefix ex: <http://example.org/> .
+    ///     ex:Cat rdfs:subClassOf ex:Animal .
+    /// "#;
+    ///
+    /// let handler = RdfHandler::new(RdfVariant::Turtle);
+    /// let reader = Cursor::new(turtle_content.as_bytes());
+    /// let provider = handler.reader(Box::new(reader))?;
+    ///
+    /// let mut providers = HashMap::new();
+    /// providers.insert("triple".to_string(), (3, provider));
+    ///
+    /// let engine = ExecutionEngine::initialize_with_data(
+    ///     program, import_manager, HashMap::new(), providers
+    /// ).await?;
+    /// ```
+    pub async fn initialize_with_data(
+        program: Program,
+        import_manager: ImportManager,
+        facts: HashMap<String, (usize, Vec<Vec<AnyDataValue>>)>,
+        providers: HashMap<String, (usize, Box<dyn TableProvider>)>,
+    ) -> Result<Self, Error> {
+        let normalized_program = NormalizedProgram::normalize_program(&program);
+
+        let mut table_manager = TableManager::new();
+        Self::register_all_predicates(&mut table_manager, &normalized_program);
+
+        // Register predicates from programmatic facts (they might not be in the rules)
+        for (predicate_name, (arity, _)) in &facts {
+            let predicate = Tag::new(predicate_name.clone());
+            table_manager.register_predicate(predicate, *arity);
+        }
+
+        // Register predicates from providers (they might not be in the rules)
+        for (predicate_name, (arity, _)) in &providers {
+            let predicate = Tag::new(predicate_name.clone());
+            table_manager.register_predicate(predicate, *arity);
+        }
+
+        Self::add_all_constants(&mut table_manager, &normalized_program);
+
+        // Add programmatic facts
+        Self::add_programmatic_facts(&mut table_manager, facts);
+
+        // Add data from providers
+        Self::add_data_providers(&mut table_manager, providers);
+
+        // Also add any facts from the program itself (inline facts in rule file)
+        Self::add_program_facts(&mut table_manager, &normalized_program);
+
+        let mut rule_infos = Vec::<RuleInfo>::new();
+        normalized_program
+            .rules()
+            .iter()
+            .for_each(|_| rule_infos.push(RuleInfo::new()));
+
+        let selection_strategy = Strategy::new(normalized_program.rules().iter().collect())?;
+
+        Ok(Self {
+            nemo_program: program,
+            program: normalized_program,
+            selection_strategy,
+            table_manager,
+            import_manager,
+            predicate_fragmentation: HashMap::new(),
+            predicate_last_union: HashMap::new(),
+            rule_infos,
+            rule_history: vec![usize::MAX],
+            step_times_ms: vec![0],
+            current_step: 1,
+        })
+    }
+
+    /// Add programmatic facts to the [TableManager].
+    fn add_programmatic_facts(
+        table_manager: &mut TableManager,
+        facts: HashMap<String, (usize, Vec<Vec<AnyDataValue>>)>,
+    ) {
+        for (predicate_name, (arity, rows)) in facts {
+            let predicate = Tag::new(predicate_name);
+            let mut table = SimpleTable::new(arity);
+
+            for row in rows {
+                table.add_row(row);
+            }
+
+            table_manager.add_edb(predicate, vec![Box::new(table)]);
+        }
+    }
+
+    /// Add data providers (e.g., from RDF/CSV content) to the [TableManager].
+    fn add_data_providers(
+        table_manager: &mut TableManager,
+        providers: HashMap<String, (usize, Box<dyn TableProvider>)>,
+    ) {
+        for (predicate_name, (_arity, provider)) in providers {
+            let predicate = Tag::new(predicate_name);
+            table_manager.add_edb(predicate, vec![provider]);
+        }
+    }
+
+    /// Add facts from the program (inline facts in rule file) to the [TableManager].
+    fn add_program_facts(table_manager: &mut TableManager, program: &NormalizedProgram) {
+        let mut predicate_to_rows = HashMap::<Tag, SimpleTable>::new();
+
+        for fact in program.facts() {
+            let table = predicate_to_rows
+                .entry(fact.predicate())
+                .or_insert(SimpleTable::new(fact.arity()));
+            table.add_row(fact.datavalues().collect());
+        }
+
+        for (predicate, table) in predicate_to_rows.into_iter() {
+            table_manager.add_edb(predicate, vec![Box::new(table)]);
+        }
     }
 
     async fn step(

@@ -14,11 +14,14 @@ use wasm_bindgen::{JsCast, JsValue, prelude::wasm_bindgen};
 use web_sys::{Blob, FileReaderSync};
 
 use nemo::{
+    api::EngineBuilder,
     datavalues::{AnyDataValue, DataValue},
     error::ReadingError,
     execution::{ExecutionEngine, execution_parameters::ExecutionParameters},
     io::{
+        ExportManager,
         ImportManager,
+        formats::{dsv::DsvHandler, rdf::{RdfHandler, RdfVariant}},
         resource_providers::{ResourceProvider, ResourceProviders, http},
     },
     rule_file::RuleFile,
@@ -393,6 +396,115 @@ impl NemoEngine {
             .map_err(|err| WasmOrInternalNemoError::Reflection(err.to_string().into()))
             .map_err(NemoError)?)
     }
+
+    /// Export a predicate's facts as an N-Triples string.
+    ///
+    /// The predicate must have arity 3 (subject, predicate, object).
+    #[wasm_bindgen(js_name = "getFactsAsNTriples")]
+    pub async fn get_facts_as_ntriples(&mut self, predicate: &str) -> Result<String, NemoError> {
+        self.export_predicate_as_rdf(predicate, RdfVariant::NTriples).await
+    }
+
+    /// Export a predicate's facts as a Turtle string.
+    ///
+    /// The predicate must have arity 3 (subject, predicate, object).
+    #[wasm_bindgen(js_name = "getFactsAsTurtle")]
+    pub async fn get_facts_as_turtle(&mut self, predicate: &str) -> Result<String, NemoError> {
+        self.export_predicate_as_rdf(predicate, RdfVariant::Turtle).await
+    }
+
+    /// Export a predicate's facts as an N-Quads string.
+    ///
+    /// The predicate must have arity 4 (subject, predicate, object, graph).
+    #[wasm_bindgen(js_name = "getFactsAsNQuads")]
+    pub async fn get_facts_as_nquads(&mut self, predicate: &str) -> Result<String, NemoError> {
+        self.export_predicate_as_rdf(predicate, RdfVariant::NQuads).await
+    }
+
+    /// Export a predicate's facts as a TriG string.
+    ///
+    /// The predicate must have arity 4 (subject, predicate, object, graph).
+    #[wasm_bindgen(js_name = "getFactsAsTriG")]
+    pub async fn get_facts_as_trig(&mut self, predicate: &str) -> Result<String, NemoError> {
+        self.export_predicate_as_rdf(predicate, RdfVariant::TriG).await
+    }
+
+    /// Export a predicate's facts as a CSV string.
+    #[wasm_bindgen(js_name = "getFactsAsCsv")]
+    pub async fn get_facts_as_csv(&mut self, predicate: &str) -> Result<String, NemoError> {
+        self.export_predicate_as_dsv(predicate, b',').await
+    }
+
+    /// Export a predicate's facts as a TSV (tab-separated) string.
+    #[wasm_bindgen(js_name = "getFactsAsTsv")]
+    pub async fn get_facts_as_tsv(&mut self, predicate: &str) -> Result<String, NemoError> {
+        self.export_predicate_as_dsv(predicate, b'\t').await
+    }
+
+    /// Internal helper to export predicate as RDF format.
+    /// Returns empty string if predicate arity doesn't match the expected format arity.
+    async fn export_predicate_as_rdf(
+        &mut self,
+        predicate: &str,
+        variant: RdfVariant,
+    ) -> Result<String, NemoError> {
+        let tag = Tag::from(predicate.to_string());
+
+        // Check arity matches expected RDF format - return empty if mismatch
+        let expected_arity = variant.arity();
+        if let Some(arity) = self.engine.predicate_arity(&tag) {
+            if arity != expected_arity {
+                return Ok(String::new());
+            }
+        }
+
+        let rows = self
+            .engine
+            .predicate_rows(&tag)
+            .await
+            .map_err(WasmOrInternalNemoError::Nemo)
+            .map_err(NemoError)?;
+
+        let Some(rows) = rows else {
+            return Ok(String::new());
+        };
+
+        let handler = RdfHandler::new(variant);
+        let export_manager = ExportManager::default();
+        export_manager
+            .export_to_string(&handler, Some(rows))
+            .map_err(WasmOrInternalNemoError::Nemo)
+            .map_err(NemoError)
+    }
+
+    /// Internal helper to export predicate as DSV format.
+    async fn export_predicate_as_dsv(
+        &mut self,
+        predicate: &str,
+        delimiter: u8,
+    ) -> Result<String, NemoError> {
+        let tag = Tag::from(predicate.to_string());
+
+        let arity = self.engine.predicate_arity(&tag).unwrap_or(0);
+
+        let rows = self
+            .engine
+            .predicate_rows(&tag)
+            .await
+            .map_err(WasmOrInternalNemoError::Nemo)
+            .map_err(NemoError)?;
+
+        let Some(rows) = rows else {
+            return Ok(String::new());
+        };
+
+        let handler = DsvHandler::new(delimiter, arity);
+        let export_manager = ExportManager::default();
+        export_manager
+            .export_to_string(&handler, Some(rows))
+            .map_err(WasmOrInternalNemoError::Nemo)
+            .map_err(NemoError)
+    }
 }
 
 #[wasm_bindgen]
@@ -499,4 +611,135 @@ pub fn set_alloc_error_hook() {
 #[wasm_bindgen(js_name = "getNemoVersion")]
 pub fn nemo_version() -> Option<String> {
     option_env!("CARGO_PKG_VERSION").map(|version| version.into())
+}
+
+/// Builder for creating a [NemoEngine] with programmatic data loading.
+///
+/// This allows loading data directly from strings (Turtle, N-Triples, CSV)
+/// instead of using `@import` directives in rule files.
+#[wasm_bindgen]
+pub struct NemoEngineBuilder {
+    builder: EngineBuilder,
+}
+
+#[wasm_bindgen]
+impl NemoEngineBuilder {
+    /// Create a new [NemoEngineBuilder] with the given rules.
+    #[wasm_bindgen(constructor)]
+    pub fn new(rules: &str) -> Self {
+        Self {
+            builder: EngineBuilder::new(rules.to_string()),
+        }
+    }
+
+    /// Add data from a Turtle string.
+    ///
+    /// # Arguments
+    /// * `predicate` - The name of the predicate (e.g., "triple")
+    /// * `content` - The Turtle content
+    #[wasm_bindgen(js_name = "addTurtle")]
+    pub fn add_turtle(mut self, predicate: &str, content: &str) -> Result<NemoEngineBuilder, NemoError> {
+        self.builder = self.builder
+            .add_data(predicate, RdfHandler::new(RdfVariant::Turtle), content)
+            .map_err(WasmOrInternalNemoError::Nemo)
+            .map_err(NemoError)?;
+        Ok(self)
+    }
+
+    /// Add data from an N-Triples string.
+    ///
+    /// # Arguments
+    /// * `predicate` - The name of the predicate (e.g., "triple")
+    /// * `content` - The N-Triples content
+    #[wasm_bindgen(js_name = "addNTriples")]
+    pub fn add_ntriples(mut self, predicate: &str, content: &str) -> Result<NemoEngineBuilder, NemoError> {
+        self.builder = self.builder
+            .add_data(predicate, RdfHandler::new(RdfVariant::NTriples), content)
+            .map_err(WasmOrInternalNemoError::Nemo)
+            .map_err(NemoError)?;
+        Ok(self)
+    }
+
+    /// Add data from an N-Quads string.
+    ///
+    /// # Arguments
+    /// * `predicate` - The name of the predicate (e.g., "quad")
+    /// * `content` - The N-Quads content
+    #[wasm_bindgen(js_name = "addNQuads")]
+    pub fn add_nquads(mut self, predicate: &str, content: &str) -> Result<NemoEngineBuilder, NemoError> {
+        self.builder = self.builder
+            .add_data(predicate, RdfHandler::new(RdfVariant::NQuads), content)
+            .map_err(WasmOrInternalNemoError::Nemo)
+            .map_err(NemoError)?;
+        Ok(self)
+    }
+
+    /// Add data from a TriG string.
+    ///
+    /// # Arguments
+    /// * `predicate` - The name of the predicate (e.g., "quad")
+    /// * `content` - The TriG content
+    #[wasm_bindgen(js_name = "addTriG")]
+    pub fn add_trig(mut self, predicate: &str, content: &str) -> Result<NemoEngineBuilder, NemoError> {
+        self.builder = self.builder
+            .add_data(predicate, RdfHandler::new(RdfVariant::TriG), content)
+            .map_err(WasmOrInternalNemoError::Nemo)
+            .map_err(NemoError)?;
+        Ok(self)
+    }
+
+    /// Add data from an RDF/XML string.
+    ///
+    /// # Arguments
+    /// * `predicate` - The name of the predicate (e.g., "triple")
+    /// * `content` - The RDF/XML content
+    #[wasm_bindgen(js_name = "addRdfXml")]
+    pub fn add_rdf_xml(mut self, predicate: &str, content: &str) -> Result<NemoEngineBuilder, NemoError> {
+        self.builder = self.builder
+            .add_data(predicate, RdfHandler::new(RdfVariant::RDFXML), content)
+            .map_err(WasmOrInternalNemoError::Nemo)
+            .map_err(NemoError)?;
+        Ok(self)
+    }
+
+    /// Add data from a CSV string.
+    ///
+    /// # Arguments
+    /// * `predicate` - The name of the predicate
+    /// * `arity` - The number of columns
+    /// * `content` - The CSV content
+    #[wasm_bindgen(js_name = "addCsv")]
+    pub fn add_csv(mut self, predicate: &str, arity: usize, content: &str) -> Result<NemoEngineBuilder, NemoError> {
+        self.builder = self.builder
+            .add_data(predicate, DsvHandler::new(b',', arity), content)
+            .map_err(WasmOrInternalNemoError::Nemo)
+            .map_err(NemoError)?;
+        Ok(self)
+    }
+
+    /// Add data from a TSV (tab-separated) string.
+    ///
+    /// # Arguments
+    /// * `predicate` - The name of the predicate
+    /// * `arity` - The number of columns
+    /// * `content` - The TSV content
+    #[wasm_bindgen(js_name = "addTsv")]
+    pub fn add_tsv(mut self, predicate: &str, arity: usize, content: &str) -> Result<NemoEngineBuilder, NemoError> {
+        self.builder = self.builder
+            .add_data(predicate, DsvHandler::new(b'\t', arity), content)
+            .map_err(WasmOrInternalNemoError::Nemo)
+            .map_err(NemoError)?;
+        Ok(self)
+    }
+
+    /// Build the [NemoEngine].
+    #[wasm_bindgen]
+    pub async fn build(self) -> Result<NemoEngine, NemoError> {
+        let engine = self.builder
+            .build()
+            .await
+            .map_err(WasmOrInternalNemoError::Nemo)
+            .map_err(NemoError)?;
+        Ok(NemoEngine { engine })
+    }
 }
